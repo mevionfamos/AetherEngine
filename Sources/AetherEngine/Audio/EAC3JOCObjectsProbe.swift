@@ -17,6 +17,9 @@ import AudioToolbox
 /// object sample and keeps its `dec3` untouched.
 final class EAC3JOCObjectsProbe: @unchecked Sendable {
 
+    /// Channels both decoders write (7.1). See `Decoders` for why not fewer.
+    static let decodedChannelCount = 8
+
     /// The probe's decision, also the form the session's init is served in.
     enum Decision: Equatable, Sendable {
         case pending
@@ -261,8 +264,20 @@ final class EAC3JOCObjectsProbe: @unchecked Sendable {
         }
     }
 
-    /// The two system decoders, both to interleaved stereo float. The object form needs no cookie
-    /// (measured: same output with and without the `dec3` bytes).
+    /// Peak of the core and of the objects over `frames`, as the probe compares them. Nil without an `ec+3` decoder.
+    static func peaksForTesting(_ frames: [[UInt8]]) -> (core: Float, objects: Float)? {
+        guard let decoders = try? Decoders() else { return nil }
+        return frames.compactMap(decoders.decode).reduce((core: 0, objects: 0)) {
+            (max($0.core, $1.core), max($0.objects, $1.objects))
+        }
+    }
+
+    /// The two system decoders, both to interleaved 7.1 float, because `AudioConverter` does not downmix the
+    /// object form. Measured on two clips: on macOS 27 its stereo output is the L and R of a 5.1 render, without
+    /// the centre. On tvOS 26.6.1 its stereo and 5.1 outputs are the first 2 and 6 channels of what it gives for
+    /// 16 channels without a layout, and dialogue in the centre came out as exact zeros in stereo. At 7.1 both
+    /// give the same full render. The object form needs no cookie (measured: same output with and without the
+    /// `dec3` bytes).
     private final class Decoders {
         struct OpenError: Error { let status: OSStatus }
 
@@ -271,7 +286,7 @@ final class EAC3JOCObjectsProbe: @unchecked Sendable {
 
         private let core: AudioConverterRef
         private let objects: AudioConverterRef
-        private var output = [Float](repeating: 0, count: 4096 * 2)
+        private var output = [Float](repeating: 0, count: 4096 * EAC3JOCObjectsProbe.decodedChannelCount)
         private let pending = Pending()
 
         init() throws {
@@ -302,15 +317,20 @@ final class EAC3JOCObjectsProbe: @unchecked Sendable {
             var out = AudioStreamBasicDescription(
                 mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
                 mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-                mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8, mChannelsPerFrame: 2,
+                mBytesPerPacket: UInt32(4 * decodedChannelCount), mFramesPerPacket: 1,
+                mBytesPerFrame: UInt32(4 * decodedChannelCount), mChannelsPerFrame: UInt32(decodedChannelCount),
                 mBitsPerChannel: 32, mReserved: 0)
             var made: AudioConverterRef?
             let status = AudioConverterNew(&input, &out, &made)
             guard status == noErr, let made else { throw OpenError(status: status) }
             var layout = AudioChannelLayout()
-            layout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
-            _ = AudioConverterSetProperty(made, kAudioConverterOutputChannelLayout,
-                                          UInt32(MemoryLayout<AudioChannelLayout>.size), &layout)
+            layout.mChannelLayoutTag = kAudioChannelLayoutTag_MPEG_7_1_C
+            let layoutStatus = AudioConverterSetProperty(made, kAudioConverterOutputChannelLayout,
+                                                         UInt32(MemoryLayout<AudioChannelLayout>.size), &layout)
+            guard layoutStatus == noErr else {
+                AudioConverterDispose(made)
+                throw OpenError(status: layoutStatus)
+            }
             return made
         }
 
@@ -350,18 +370,18 @@ final class EAC3JOCObjectsProbe: @unchecked Sendable {
                 pending.consumed = false
                 defer { pending.bytes = nil }
                 while true {
-                    var frames = UInt32(output.count / 2)
+                    var frames = UInt32(output.count / EAC3JOCObjectsProbe.decodedChannelCount)
                     let status: OSStatus = output.withUnsafeMutableBytes { out in
                         var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
-                            mNumberChannels: 2, mDataByteSize: UInt32(out.count), mData: out.baseAddress))
+                            mNumberChannels: UInt32(EAC3JOCObjectsProbe.decodedChannelCount), mDataByteSize: UInt32(out.count), mData: out.baseAddress))
                         return AudioConverterFillComplexBuffer(
                             converter, Self.supplyInput, Unmanaged.passUnretained(pending).toOpaque(),
                             &frames, &list, nil)
                     }
-                    for i in 0..<Int(frames) * 2 { peak = max(peak, abs(output[i])) }
+                    for i in 0..<Int(frames) * EAC3JOCObjectsProbe.decodedChannelCount { peak = max(peak, abs(output[i])) }
                     if status == Self.needMoreInput || (status == noErr && frames == 0) { break }
                     if status != noErr { failed = true; break }
-                    if pending.consumed && frames < UInt32(output.count / 2) { break }
+                    if pending.consumed && frames < UInt32(output.count / EAC3JOCObjectsProbe.decodedChannelCount) { break }
                 }
             }
             return failed ? nil : peak

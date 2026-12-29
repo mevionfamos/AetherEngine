@@ -109,6 +109,7 @@ struct EAC3JOCObjectsProbeTests {
         .appendingPathComponent("Fixtures/user")
     private static let silentObjects = fixtures.appendingPathComponent("joc-objects-silent-dune2.ec3")
     private static let audibleObjects = fixtures.appendingPathComponent("joc-objects-audible-robabank.ec3")
+    private static let centreOnly = fixtures.appendingPathComponent("joc-objects-centre-only-dune.ec3")
 
     /// Ten seconds of each title from the Discord report, cut from the engine's own HLS output; they
     /// cannot be committed. Both are 768 kbit/s DD+ JOC 5.1 with the same `dec3`.
@@ -128,6 +129,23 @@ struct EAC3JOCObjectsProbeTests {
             }
             #expect(decision == expected, "\(url.lastPathComponent)")
         }
+    }
+
+    /// The frames an Apple TV 4K (tvOS 26.6.1) judged silent: dialogue in the centre, 3207.232 s into the English
+    /// 768 kbit/s DD+ JOC track of Dune (2021, 4K HDR10). Cut 313 frames of 3072 bytes from frame 100226.
+    /// macOS 27 never reaches the wrong verdict here, since its stereo output keeps a trace in L and R. So this
+    /// compares the levels, and catches a return to stereo but not to 5.1, which is a full mix on macOS.
+    @Test("objects in the centre channel are heard at the level of the core",
+          .enabled(if: FileManager.default.fileExists(atPath: EAC3JOCObjectsProbeTests.centreOnly.path)))
+    func centreChannelIsHeard() async throws {
+        await AtmosDecoderPrimer.shared.ensurePrimed()
+        let window = Self.syncFrames(try Data(contentsOf: Self.centreOnly)).prefix(EAC3JOCObjectsProbe.Verdict.requiredAudibleFrames)
+        guard let peaks = EAC3JOCObjectsProbe.peaksForTesting(Array(window)) else {
+            print("[EAC3JOCObjectsProbeTests] no ec+3 decoder here, skipping")
+            return
+        }
+        #expect(peaks.core > EAC3JOCObjectsProbe.Verdict.audibleFloor)
+        #expect(peaks.objects > peaks.core / 2)
     }
 
     /// The engine's own silent Atmos stream: real JOC whose core is silent too. Nothing there may read

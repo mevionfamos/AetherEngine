@@ -10,6 +10,13 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Fixed
+
+- **An Atmos track (E-AC-3 JOC) kept as 5.1 on Apple TV because playback started on dialogue in the centre channel.** The
+  check for tracks whose objects decode to silence decoded to stereo, and Apple's decoder does not downmix the objects
+  for that. On tvOS 26.6.1 such a scene came out as exact zeros, so the init went out without its JOC extension. The
+  check now decodes to 7.1, and the same scene keeps its Atmos on that Apple TV.
+
 _Nothing yet._
 
 ## [7.87.0] - 2026-12-26
